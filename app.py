@@ -69,10 +69,17 @@ def apply_custom_css():
         max-width: 320px !important;
     }
 
+    
     [data-testid="stSidebar"] * {
         font-family: 'Exo 2', sans-serif;
     }
 
+    
+    /* Keep Streamlit's icon font — otherwise icons show as words like "upload" */
+    [data-testid="stIconMaterial"] {
+        font-family: 'Material Symbols Rounded' !important;
+    }
+    
     [data-testid="stSidebar"] h1 {
         font-family: 'Orbitron', monospace !important;
         font-size: 1.2rem !important;
