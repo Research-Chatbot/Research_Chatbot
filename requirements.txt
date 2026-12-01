@@ -1,14 +1,17 @@
-streamlit
-langchain
-langchain-core
-langchain-groq
-langchain-community
-groq
-faiss-cpu
-sentence-transformers
-pymupdf
-duckduckgo-search
-python-dotenv
-pillow
-numpy
-ddgs
+streamlit>=1.37
+langchain-core>=0.3
+langchain-groq>=0.2
+faiss-cpu>=1.8
+sentence-transformers>=3.0
+pymupdf>=1.24.3
+ddgs>=9.0
+python-dotenv>=1.0
+numpy>=1.26
+pillow>=10.0
+
+# Optional: OCR for scanned PDFs. Also needs the Tesseract program
+# (locally: apt/brew install tesseract; on Streamlit Cloud: add `tesseract-ocr` to packages.txt)
+# pytesseract>=0.3.10
+
+# Development
+pytest>=8.0

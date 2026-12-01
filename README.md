@@ -13,8 +13,10 @@
 - **Live Web Search** — DuckDuckGo integration for real-time results
 - **Concise mode** — 2-3 sentence sharp answers
 - **Detailed mode** — in-depth paragraph explanations with citations
-- **Source transparency** — see exactly which paper or URL answered your question
-- **Chat history** — saved automatically, reload any past conversation
+- **Source transparency** — see exactly which paper (and page) or URL answered your question
+- **Follow-up aware** — follow-ups like "explain that more" are rewritten into standalone search queries
+- **Private per user** — your uploaded papers and chat history are visible only to you
+- **Chat history** — saved automatically, reload any past conversation (with its sources)
 
 ---
 
@@ -22,7 +24,7 @@
 
 | Component | Tool |
 |---|---|
-| LLM | Groq `llama-3.3-70b-versatile` |
+| LLM | Groq `openai/gpt-oss-120b` (answers) + `openai/gpt-oss-20b` (query rewriting) |
 | Embeddings | `BAAI/bge-small-en-v1.5` |
 | Vector DB | FAISS |
 | PDF Parsing | PyMuPDF|
@@ -36,8 +38,8 @@
 
 **1. Clone the repository**
 ```bash
-git clone https://github.com/toshimajaiswal/RESEARCHMIND.git
-cd RESEARCHMIND
+git clone https://github.com/toshimajaiswal/Research_Chatbot.git
+cd Research_Chatbot
 ```
 
 **2. Create virtual environment**
@@ -69,21 +71,23 @@ streamlit run app.py
 
 ## Project Structure
 ```
-RESEARCHMIND/
+Research_Chatbot/
 ├── app.py                  # Main Streamlit application
 ├── requirements.txt
 ├── .gitignore
 ├── config/
 │   └── config.py           # API keys and model settings
 ├── models/
-│   ├── llm.py              # Groq LLM setup
+│   ├── llm.py              # Groq LLM setup (answer + rewrite models)
 │   └── embeddings.py       # BGE embedding model
 └── utils/
-    ├── rag_pipeline.py     # PDF parsing, FAISS indexing, retrieval
+    ├── rag_pipeline.py     # PDF parsing, chunking, per-user FAISS VectorStore
+    ├── query.py            # Small-talk detection + follow-up query rewriting
     ├── web_search.py       # DuckDuckGo search
     ├── prompt.py           # System prompt builder
-    ├── chat_history.py     # SQLite chat history
+    ├── chat_history.py     # SQLite chat history (isolated per user)
     └── __init__.py
+tests/                      # pytest suite (no API key or model download needed)
 ```
 
 ---
@@ -100,11 +104,15 @@ RESEARCHMIND/
 ```
 User uploads PDF
       ↓
-PyMuPDF extracts text → chunked → BGE embeddings → FAISS index
+PyMuPDF extracts text page by page → sentence-aware chunks (with page numbers)
+      → BGE embeddings → the user's own FAISS index
       ↓
 User asks a question
       ↓
-Question embedded → FAISS retrieves top-3 relevant chunks
+Small talk? → answer directly, no search
+Follow-up?  → rewritten into a standalone query
+      ↓
+Query embedded (BGE query prefix) → FAISS returns top-4 chunks above a relevance threshold
       ↓
 DuckDuckGo fetches live web results (if enabled)
       ↓
@@ -115,12 +123,24 @@ Sources displayed to user
 
 ---
 
+## Run the tests
+
+```bash
+pytest
+```
+The tests use a stand-in embedder and mocked LLM, so they run offline in a few seconds.
+
+---
+
 ## Notes
 
 - Works with **any PDF** in any domain — not limited to AI/research papers
 - For best results, upload text-based PDFs (downloaded from arXiv, not scanned)
-- Free Groq tier allows ~100,000 tokens/day — use concise mode for longer sessions
-- Chat history resets if the app is restarted on Streamlit Cloud 
+- The free Groq tier has daily token limits — use concise mode for longer sessions
+- Chat history is private to your link (`?uid=...` in the URL) — bookmark it to come back to your chats
+- Chat history resets if the app is restarted on Streamlit Cloud
+- If Groq retires a model, set `GROQ_MODEL` / `GROQ_REWRITE_MODEL` in `.env` or Streamlit secrets — no code change needed
+- Scanned PDFs need OCR: `pip install pytesseract` plus the Tesseract program (on Streamlit Cloud add `tesseract-ocr` to `packages.txt`)
 
 ---
 

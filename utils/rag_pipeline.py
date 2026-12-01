@@ -1,165 +1,225 @@
+"""
+RAG pipeline: PDF → pages → sentence-aware chunks → BGE embeddings → FAISS.
+
+Each user gets their own VectorStore (kept in st.session_state by app.py),
+so one visitor's papers are never searchable by another visitor.
+"""
+import hashlib
 import io
-import fitz                          # PyMuPDF for PDF text extraction
+import logging
+import re
+
 import faiss
 import numpy as np
+import pymupdf  # PyMuPDF
+
+from config.config import (
+    CHUNK_OVERLAP, CHUNK_SIZE, MIN_CHUNK_CHARS, MIN_RELEVANCE, TOP_K_RESULTS,
+)
 from models.embeddings import embed_texts
-from config.config import CHUNK_SIZE, CHUNK_OVERLAP, TOP_K_RESULTS
 
-# Global in-memory stores
-_faiss_index   = None
-_doc_store     = []       # [{"text": ..., "source": ...}, ...]
-_indexed_files = set()    # tracks filenames already indexed to prevent duplicates
+logger = logging.getLogger(__name__)
 
 
-def _get_index(dim: int):
-    """
-    Creates FAISS index on first call using actual embedding dimension.
-    IndexFlatIP = cosine similarity (works when vectors are L2-normalized).
-    """
-    global _faiss_index
-    if _faiss_index is None:
-        _faiss_index = faiss.IndexFlatIP(dim)
-    return _faiss_index
+# ── PDF extraction ─────────────────────────────────────────────────────────
+
+def file_fingerprint(data: bytes) -> str:
+    """Content hash — identifies a file by its bytes, not its name."""
+    return hashlib.sha256(data).hexdigest()
 
 
 def _ocr_page(page) -> str:
-    """OCR fallback for scanned/image-based PDF pages."""
+    """OCR fallback for scanned pages. Needs `pytesseract` + the Tesseract binary; skipped if missing."""
     try:
         import pytesseract
         from PIL import Image
+    except ImportError:
+        return ""
+    try:
         pix = page.get_pixmap(dpi=200)
         img = Image.open(io.BytesIO(pix.tobytes("png")))
         return pytesseract.image_to_string(img)
-    except Exception:
+    except Exception as e:
+        logger.warning("OCR failed on page %s: %s", page.number + 1, e)
         return ""
 
 
-def extract_text_from_pdf(file) -> str:
+def _clean(text: str) -> str:
+    """Undo PDF line-wrapping so sentences are continuous."""
+    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)        # re-join words hyphenated across lines
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{2,}", "\n\n", text)              # keep paragraph breaks
+    text = re.sub(r"(?<!\n)\n(?!\n)", " ", text)        # single line breaks → spaces
+    return text.strip()
+
+
+def extract_pages(data: bytes) -> list[tuple[int, str]]:
     """
-    Extracts text from uploaded PDF.
-    Falls back to block-level extraction then OCR if no text layer found.
+    Returns [(page_number, text), ...] with 1-based page numbers.
+    Per page: normal text layer → block-level text → OCR.
     """
     try:
-        doc        = fitz.open(stream=file.read(), filetype="pdf")
-        text_parts = []
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception as e:
+        raise ValueError(f"Could not open PDF: {e}") from e
 
-        for page in doc:
+    pages = []
+    with doc:
+        for page_no, page in enumerate(doc, start=1):
             text = page.get_text("text").strip()
+            if not text:
+                blocks = page.get_text("blocks")
+                text = " ".join(b[4] for b in blocks if b[6] == 0).strip()   # b[6] == 0 → text block
+            if not text:
+                text = _ocr_page(page).strip()
             if text:
-                text_parts.append(text)
-            else:
-                # Try block-level before OCR
-                blocks     = page.get_text("blocks")
-                block_text = " ".join(b[4] for b in blocks if b[6] == 0).strip()
-                if block_text:
-                    text_parts.append(block_text)
-                else:
-                    ocr = _ocr_page(page)
-                    if ocr.strip():
-                        text_parts.append(ocr)
+                pages.append((page_no, _clean(text)))
 
-        full_text = "\n\n".join(text_parts).strip()
-
-        if not full_text:
-            raise ValueError(
-                "Could not extract text. PDF appears image-based. "
-                "Download from arXiv for a text-based version."
-            )
-        return full_text
-
-    except ValueError:
-        raise
-    except Exception as e:
-        raise RuntimeError(f"PDF extraction failed: {e}")
+    if not pages:
+        raise ValueError(
+            "No text could be extracted — the PDF looks scanned/image-only. "
+            "Use a text-based PDF (e.g. from arXiv) or install Tesseract for OCR."
+        )
+    return pages
 
 
-def chunk_text(text: str) -> list[str]:
+# ── Chunking ───────────────────────────────────────────────────────────────
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n\n+")
+
+
+def _split_long(sentence: str, limit: int) -> list[str]:
+    """Hard-splits a sentence longer than `limit` at word boundaries."""
+    pieces = []
+    while len(sentence) > limit:
+        cut = sentence.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        pieces.append(sentence[:cut].strip())
+        sentence = sentence[cut:].strip()
+    if sentence:
+        pieces.append(sentence)
+    return pieces
+
+
+def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
     """
-    Splits text into overlapping chunks.
-    Overlap ensures context at chunk boundaries is not lost.
+    Packs whole sentences into chunks of at most `chunk_size` characters.
+    The last sentences of each chunk (up to `overlap` characters) are repeated
+    at the start of the next one, so context at the boundary isn't lost.
+    Unlike fixed character windows, this never cuts a word or sentence in half.
     """
-    chunks, start = [], 0
-    while start < len(text):
-        end   = min(start + CHUNK_SIZE, len(text))
-        chunk = text[start:end].strip()
-        if len(chunk) > 100:    # filter chunks too short to be meaningful
-            chunks.append(chunk)
-        start += CHUNK_SIZE - CHUNK_OVERLAP
-    return chunks
+    sentences = []
+    for s in _SENTENCE_END.split(text):
+        s = s.strip()
+        if s:
+            sentences.extend(_split_long(s, chunk_size))
+
+    chunks, current, current_len = [], [], 0
+    for sentence in sentences:
+        if current and current_len + len(sentence) + 1 > chunk_size:
+            chunks.append(" ".join(current))
+            # carry trailing sentences into the next chunk as overlap
+            carry, carry_len = [], 0
+            for prev in reversed(current):
+                if carry_len + len(prev) + 1 > overlap:
+                    break
+                carry.insert(0, prev)
+                carry_len += len(prev) + 1
+            current, current_len = carry, carry_len
+        current.append(sentence)
+        current_len += len(sentence) + 1
+
+    if current:
+        chunks.append(" ".join(current))
+
+    return [c for c in chunks if len(c) >= MIN_CHUNK_CHARS]
 
 
-def add_document_to_db(filename: str, file) -> int:
+# ── Vector store ───────────────────────────────────────────────────────────
+
+class VectorStore:
     """
-    Full RAG indexing pipeline:
-    PDF → text → chunks → BGE embeddings → FAISS index.
-    Skips silently if file already indexed this session.
+    In-memory FAISS index for ONE user.
+
+    FAISS only stores vectors, so `entries[i]` holds the text/source/page for
+    FAISS row i. The raw vectors are kept too, so a removed file can be
+    dropped by rebuilding the index from the remaining rows.
     """
-    global _doc_store, _indexed_files
 
-    # Prevent double-indexing same file
-    if filename in _indexed_files:
-        return 0
+    def __init__(self):
+        self.index: faiss.IndexFlatIP | None = None   # exact search; inner product == cosine on unit vectors
+        self.entries: list[dict] = []
+        self.files: dict[str, dict] = {}             # file_id → {"name", "chunks"}
+        self._vectors: np.ndarray | None = None
 
-    try:
-        text   = extract_text_from_pdf(file)
-        chunks = chunk_text(text)
+    # -- indexing --
+    def add_pdf(self, name: str, data: bytes, file_id: str | None = None) -> int:
+        """Indexes a PDF. Returns the number of chunks added (0 if this exact file is already indexed)."""
+        file_id = file_id or file_fingerprint(data)
+        if file_id in self.files:
+            return 0
 
-        if not chunks:
-            raise ValueError("No valid chunks could be extracted")
+        entries = [
+            {"text": chunk, "source": name, "page": page_no, "file_id": file_id}
+            for page_no, page_text in extract_pages(data)
+            for chunk in chunk_text(page_text)
+        ]
+        if not entries:
+            raise ValueError("The PDF has text, but none of it formed a usable chunk.")
 
-        # Embed all chunks in one batch
-        embeddings = embed_texts(chunks)
+        vectors = embed_texts([e["text"] for e in entries])
+        self._append(vectors, entries)
+        self.files[file_id] = {"name": name, "chunks": len(entries)}
+        logger.info("Indexed %s: %d chunks", name, len(entries))
+        return len(entries)
 
-        if not embeddings:
-            raise ValueError("Embedding returned empty result")
+    def _append(self, vectors: np.ndarray, entries: list[dict]) -> None:
+        if self.index is None:
+            self.index = faiss.IndexFlatIP(vectors.shape[1])   # dimension taken from the real embeddings
+        self.index.add(vectors)
+        self._vectors = vectors if self._vectors is None else np.vstack([self._vectors, vectors])
+        self.entries.extend(entries)
 
-        # Convert to float32 — required by FAISS
-        vectors = np.array(embeddings, dtype="float32")
+    def remove_file(self, file_id: str) -> None:
+        """Removes every chunk of a file and rebuilds the index from what's left."""
+        if file_id not in self.files:
+            return
+        keep = [i for i, e in enumerate(self.entries) if e["file_id"] != file_id]
+        del self.files[file_id]
+        self.entries = [self.entries[i] for i in keep]
+        if keep:
+            self._vectors = self._vectors[keep]
+            self.index = faiss.IndexFlatIP(self._vectors.shape[1])
+            self.index.add(self._vectors)
+        else:
+            self.index, self._vectors = None, None
 
-        # Infer dimension from actual embeddings and init FAISS index
-        index = _get_index(dim=vectors.shape[1])
-        index.add(vectors)
-
-        # Store metadata aligned with FAISS vector indices
-        for chunk in chunks:
-            _doc_store.append({"text": chunk, "source": filename})
-
-        _indexed_files.add(filename)
-        return len(chunks)
-
-    except Exception as e:
-        raise RuntimeError(f"Indexing failed: {e}")
-
-
-def retrieve_relevant_chunks(query: str) -> list[dict]:
-    """
-    Embeds the query and searches FAISS for top-K most similar chunks.
-    Returns empty list gracefully if no docs indexed yet.
-    """
-    try:
-        if _faiss_index is None or _faiss_index.ntotal == 0:
+    # -- retrieval --
+    def search(self, query: str, k: int = TOP_K_RESULTS, min_score: float = MIN_RELEVANCE) -> list[dict]:
+        """
+        Returns up to k chunks with cosine similarity ≥ min_score, best first.
+        An empty list means "the papers don't cover this" — that is intended,
+        it stops irrelevant text from being forced into the prompt.
+        """
+        if self.index is None or self.index.ntotal == 0:
             return []
 
-        # is_query=True applies BGE prefix for better retrieval accuracy
-        query_vector           = np.array(embed_texts([query], is_query=True), dtype="float32")
-        distances, indices     = _faiss_index.search(query_vector, TOP_K_RESULTS)
+        query_vector = embed_texts([query], is_query=True)
+        scores, ids = self.index.search(query_vector, min(k, self.index.ntotal))
 
         results = []
-        for dist, idx in zip(distances[0], indices[0]):
-            if idx == -1 or idx >= len(_doc_store):   # skip empty FAISS slots
+        for score, i in zip(scores[0], ids[0]):
+            if i < 0 or score < min_score:      # -1 = empty FAISS slot
                 continue
-            entry = _doc_store[idx]
+            e = self.entries[i]
             results.append({
-                "text":      entry["text"],
-                "source":    entry["source"],
-                "relevance": round(float(dist), 3)
+                "text":      e["text"],
+                "source":    e["source"],
+                "page":      e["page"],
+                "relevance": round(float(score), 3),
             })
         return results
 
-    except Exception:
-        return []
-
-
-def get_indexed_files() -> list[str]:
-    """Returns list of filenames currently indexed — used by app.py sidebar."""
-    return list(_indexed_files)
+    def indexed_files(self) -> list[str]:
+        return [f["name"] for f in self.files.values()]

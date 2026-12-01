@@ -7,3 +7,4 @@ faiss_index/
 secrets.toml
 .streamlit/secrets.toml
 attention.pdf
+.pytest_cache/

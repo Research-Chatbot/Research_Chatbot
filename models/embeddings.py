@@ -1,38 +1,41 @@
-from sentence_transformers import SentenceTransformer
-from config.config import EMBEDDING_MODEL
+import numpy as np
+import streamlit as st
 
-_model = None
+from config.config import BGE_QUERY_PREFIX, EMBEDDING_MODEL
 
-def get_embedding_model() -> SentenceTransformer:
-    """Singleton — loads BGE-small once and reuses it across all calls."""
-    global _model
-    try:
-        if _model is None:
-            _model = SentenceTransformer(EMBEDDING_MODEL)
-        return _model
-    except Exception as e:
-        raise RuntimeError(f"Failed to load embedding model: {e}")
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
+@st.cache_resource(show_spinner="Loading embedding model…")
+def get_embedding_model():
     """
-    BGE models perform better with a query prefix for retrieval tasks.
-    We add it only for single queries, not for document chunks.
+    Loads BGE-small once per server process and shares it between all users.
+    The model itself holds no user data, so sharing it is safe.
+    Imported lazily because sentence-transformers/torch are slow to import.
     """
-    try:
-        if not texts:
-            raise ValueError("embed_texts received empty list")
+    from sentence_transformers import SentenceTransformer
+    return SentenceTransformer(EMBEDDING_MODEL)
 
-        model = get_embedding_model()
 
-        # BGE-specific: prefix single queries with instruction for better retrieval
-        if len(texts) == 1:
-            texts = [f"Represent this sentence for searching relevant passages: {texts[0]}"]
+def embed_texts(texts: list[str], is_query: bool = False) -> np.ndarray:
+    """
+    Embeds texts into L2-normalised float32 vectors (shape: [len(texts), dim]).
 
-        embeddings = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
+    BGE is trained for asymmetric retrieval: search queries get an instruction
+    prefix, document chunks do not. Set is_query=True only for user questions.
+    """
+    if not texts:
+        raise ValueError("embed_texts received an empty list")
 
-        if embeddings is None or len(embeddings) == 0:
-            raise ValueError("Embedding model returned empty result")
+    if is_query:
+        texts = [BGE_QUERY_PREFIX + t for t in texts]
 
-        return embeddings.tolist()
-    except Exception as e:
-        raise RuntimeError(f"Embedding failed: {e}")
+    vectors = get_embedding_model().encode(
+        texts,
+        normalize_embeddings=True,   # unit length → inner product == cosine similarity
+        show_progress_bar=False,
+        batch_size=32,
+    )
+    vectors = np.asarray(vectors, dtype="float32")   # FAISS requires float32
+
+    if vectors.ndim != 2 or vectors.shape[0] != len(texts):
+        raise RuntimeError(f"Embedding model returned unexpected shape {vectors.shape}")
+    return vectors

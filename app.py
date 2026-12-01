@@ -1,18 +1,21 @@
+import html
+import logging
+import re
+import uuid
+
 import streamlit as st
-import os
-import sys
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
-
+from config.config import MAX_HISTORY_MESSAGES
 from models.llm import get_chatgroq_model
-from utils.rag_pipeline import add_document_to_db, retrieve_relevant_chunks, get_indexed_files
-from utils.web_search import web_search
+from utils import chat_history as history
 from utils.prompt import build_system_prompt
-from utils.chat_history import (
-    save_session, load_all_sessions,
-    load_session_messages, delete_session, delete_all_sessions
-)
+from utils.query import is_small_talk, rewrite_followup
+from utils.rag_pipeline import VectorStore, file_fingerprint
+from utils.web_search import WebSearchError, web_search
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("researchmind")
 
 
 def apply_custom_css():
@@ -244,21 +247,66 @@ def apply_custom_css():
     """, unsafe_allow_html=True)
 
 
-def get_chat_response(chat_model, messages, system_prompt):
-    """Core function from base template — unchanged."""
-    try:
-        formatted_messages = [SystemMessage(content=system_prompt)]
-        for msg in messages:
-            if msg["role"] == "user":
-                formatted_messages.append(HumanMessage(content=msg["content"]))
-            else:
-                formatted_messages.append(AIMessage(content=msg["content"]))
-        return chat_model.invoke(formatted_messages).content
-    except Exception as e:
-        return f"Error: {str(e)}"
+# ── Helpers ────────────────────────────────────────────────────────────────
+
+def _esc(value) -> str:
+    """Escapes text before it goes into raw HTML (filenames and web titles are untrusted)."""
+    return html.escape(str(value), quote=True)
+
+
+def _safe_url(url: str) -> str:
+    return url if isinstance(url, str) and url.startswith(("http://", "https://")) else ""
+
+
+def get_user_id() -> str:
+    """
+    Anonymous per-browser identity. Stored in the URL (?uid=...) so chat history
+    survives a page refresh; anyone without the link can't see it.
+    """
+    if "user_id" not in st.session_state:
+        uid = st.query_params.get("uid", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", uid or ""):
+            uid = uuid.uuid4().hex
+            st.query_params["uid"] = uid
+        st.session_state.user_id = uid
+    return st.session_state.user_id
+
+
+def init_state() -> None:
+    defaults = {
+        "messages": [],
+        "active_session_id": None,
+        "vector_store": VectorStore(),   # per-user index — never shared between visitors
+        "failed_files": {},              # file_id → error message (so a bad PDF isn't retried every rerun)
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def get_chat_response(chat_model, messages, system_prompt) -> str:
+    """Sends the system prompt + the most recent turns. Raises on failure (caller shows the error)."""
+    formatted = [SystemMessage(content=system_prompt)]
+    for msg in messages[-MAX_HISTORY_MESSAGES:]:
+        if msg["role"] == "user":
+            formatted.append(HumanMessage(content=msg["content"]))
+        else:
+            formatted.append(AIMessage(content=msg["content"]))
+    content = (chat_model.invoke(formatted).content or "").strip()
+    if not content:
+        raise RuntimeError("The model returned an empty answer. Please try again.")
+    return content
 
 
 def _render_sources(sources: dict):
+    if sources.get("query"):
+        st.markdown(
+            "<p style='font-family:Share Tech Mono,monospace;color:#2a5a6a;"
+            "font-size:0.72rem;margin-bottom:8px;'>searched for: "
+            f"{_esc(sources['query'])}</p>",
+            unsafe_allow_html=True
+        )
+
     if sources.get("rag"):
         st.markdown(
             "<p style='font-family:Share Tech Mono,monospace;color:#00ffaa;"
@@ -267,6 +315,7 @@ def _render_sources(sources: dict):
             unsafe_allow_html=True
         )
         for c in sources["rag"]:
+            page = f" · p. {_esc(c['page'])}" if c.get("page") else ""
             st.markdown(
                 f"""<div style="background:rgba(0,255,170,0.05);
                 border:1px solid rgba(0,255,170,0.2);
@@ -274,9 +323,9 @@ def _render_sources(sources: dict):
                 padding:6px 12px;margin:4px 0;
                 font-family:'Share Tech Mono',monospace;
                 font-size:0.78rem;color:#00ffaa;">
-                📄 {c['source']}
+                📄 {_esc(c['source'])}{page}
                 <span style="color:#1a5a4a;margin-left:12px;">
-                    relevance: {c['relevance']}
+                    relevance: {_esc(c['relevance'])}
                 </span></div>""",
                 unsafe_allow_html=True
             )
@@ -289,18 +338,84 @@ def _render_sources(sources: dict):
             unsafe_allow_html=True
         )
         for r in sources["web"]:
-            if r["url"]:
-                st.markdown(
-                    f"""<div style="background:rgba(0,191,255,0.04);
-                    border:1px solid rgba(0,191,255,0.15);
-                    border-left:2px solid #00bfff;border-radius:3px;
-                    padding:6px 12px;margin:4px 0;font-size:0.82rem;">
-                    🔗 <a href="{r['url']}" target="_blank"
-                    style="color:#00bfff;text-decoration:none;
-                    font-family:'Exo 2',sans-serif;font-weight:500;">
-                    {r['title']}</a></div>""",
-                    unsafe_allow_html=True
-                )
+            url = _safe_url(r.get("url", ""))
+            if not url:
+                continue
+            st.markdown(
+                f"""<div style="background:rgba(0,191,255,0.04);
+                border:1px solid rgba(0,191,255,0.15);
+                border-left:2px solid #00bfff;border-radius:3px;
+                padding:6px 12px;margin:4px 0;font-size:0.82rem;">
+                🔗 <a href="{_esc(url)}" target="_blank" rel="noopener noreferrer"
+                style="color:#00bfff;text-decoration:none;
+                font-family:'Exo 2',sans-serif;font-weight:500;">
+                {_esc(r['title'])}</a></div>""",
+                unsafe_allow_html=True
+            )
+
+
+def sync_uploaded_files(uploaded_files) -> None:
+    """
+    Keeps the user's index in step with the uploader:
+    new files are indexed, files removed from the uploader are removed from the index.
+    Files are identified by content hash, so two different PDFs with the same name both work.
+    """
+    store: VectorStore = st.session_state.vector_store
+    failed: dict = st.session_state.failed_files
+
+    current = {}
+    for f in uploaded_files or []:
+        data = f.getvalue()
+        current[file_fingerprint(data)] = (f.name, data)
+
+    for file_id in list(store.files):
+        if file_id not in current:
+            store.remove_file(file_id)
+
+    for file_id, (name, data) in current.items():
+        if file_id in store.files:
+            continue
+        if file_id in failed:
+            st.error(f"❌ {name}: {failed[file_id]}")
+            continue
+        with st.spinner(f"Indexing {name}…"):
+            try:
+                n = store.add_pdf(name, data, file_id=file_id)
+                st.success(f"✅ {name} — {n} chunks indexed")
+            except Exception as e:
+                logger.exception("Indexing failed for %s", name)
+                failed[file_id] = str(e)
+                st.error(f"❌ {name}: {e}")
+
+
+def answer(prompt: str, mode: str, use_web: bool):
+    """Runs retrieval + generation. Returns (response, sources, notes). Raises if the LLM call fails."""
+    store: VectorStore = st.session_state.vector_store
+    previous = st.session_state.messages[:-1]       # everything before the current question
+    rag_chunks, web_results, notes = [], [], []
+    search_query = None
+
+    chat_model = get_chatgroq_model(mode)           # fails fast if the API key is missing
+
+    if not is_small_talk(prompt):
+        search_query = rewrite_followup(prompt, previous)
+
+        try:
+            rag_chunks = store.search(search_query)
+        except Exception:
+            logger.exception("Paper retrieval failed")
+            notes.append("⚠️ Couldn't search your uploaded papers for this message.")
+
+        if use_web:
+            try:
+                web_results = web_search(search_query)
+            except WebSearchError:
+                notes.append("⚠️ Live web search is unavailable right now — answered without it.")
+
+    system_prompt = build_system_prompt(mode, rag_chunks, web_results)
+    response = get_chat_response(chat_model, st.session_state.messages, system_prompt)
+    sources = {"rag": rag_chunks, "web": web_results, "query": search_query}
+    return response, sources, notes
 
 
 def instructions_page():
@@ -308,11 +423,10 @@ def instructions_page():
     st.markdown("""
 ## What is ResearchMind?
 An AI research assistant that:
-- Upload multiple research PDFs and chat across all of them
-- Pull live web results 
-- Switch between Concise and Detailed response modes
-- See exactly which source answered your question
-
+- Lets you upload multiple research PDFs and chat across all of them
+- Pulls live web results
+- Switches between Concise and Detailed response modes
+- Shows exactly which paper (and page) or web page answered your question
 
 ## How to Use
 1. Go to the **Chat** page
@@ -321,18 +435,17 @@ An AI research assistant that:
 4. Pick **Concise** or **Detailed** mode
 5. Ask your research questions!
 
+Your uploaded papers and chats are private to you. Chat history is tied to this page's link —
+bookmark it to come back to your chats.
+
 ---
 Ready? → Navigate to **Chat** in the sidebar!
 """)
 
 
 def chat_page():
-
-    # ── Session state init — MUST be before any st.session_state access ──
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
-    if "active_session_id" not in st.session_state:
-        st.session_state["active_session_id"] = None
+    user_id = get_user_id()
+    store: VectorStore = st.session_state.vector_store
 
     # ── Sidebar ────────────────────────────────────────────────────────────
     with st.sidebar:
@@ -346,13 +459,11 @@ def chat_page():
 
         use_web = st.toggle("🌐 Live Web Search", value=True)
 
-        # ── New Chat ───
         st.divider()
         if st.button("New Chat", use_container_width=True):
-            if st.session_state.messages and st.session_state["active_session_id"] is None:
-                save_session(st.session_state.messages)
-            st.session_state.messages             = []
-            st.session_state["active_session_id"] = None
+            # every turn is already saved, so starting fresh just clears the screen
+            st.session_state.messages = []
+            st.session_state.active_session_id = None
             st.rerun()
 
         st.divider()
@@ -361,20 +472,9 @@ def chat_page():
         uploaded_files = st.file_uploader(
             "Drop PDFs here", type=["pdf"], accept_multiple_files=True
         )
+        sync_uploaded_files(uploaded_files)
 
-        if uploaded_files:
-            for file in uploaded_files:
-                key = f"indexed_{file.name}"
-                if key not in st.session_state:
-                    with st.spinner(f"Indexing {file.name}…"):
-                        try:
-                            n = add_document_to_db(file.name, file)
-                            st.session_state[key] = True
-                            st.success(f"✅ {file.name} — {n} chunks indexed")
-                        except Exception as e:
-                            st.error(f"❌ {file.name}: {e}")
-
-        indexed = get_indexed_files()
+        indexed = store.indexed_files()
         if indexed:
             st.divider()
             st.markdown("**Indexed Papers:**")
@@ -385,14 +485,21 @@ def chat_page():
                     border-left:2px solid #00ffaa;border-radius:3px;
                     padding:6px 10px;margin:3px 0;font-size:0.78rem;
                     color:#00ffaa;font-family:'Share Tech Mono',monospace;">
-                    📄 {name}</div>""",
+                    📄 {_esc(name)}</div>""",
                     unsafe_allow_html=True
                 )
 
         st.divider()
         st.header("🕘 Chat History")
+        st.caption("Private to this link — bookmark it to keep your chats.")
 
-        sessions = load_all_sessions()
+        try:
+            sessions = history.load_all_sessions(user_id)
+        except Exception:
+            logger.exception("Loading chat history failed")
+            sessions = []
+            st.warning("Couldn't load chat history.")
+
         if sessions:
             for s in sessions:
                 col1, col2 = st.columns([5, 1])
@@ -402,17 +509,20 @@ def chat_page():
                         key=f"load_{s['id']}",
                         use_container_width=True
                     ):
-                        st.session_state.messages             = load_session_messages(s["id"])
-                        st.session_state["active_session_id"] = s["id"]
+                        st.session_state.messages = history.load_session_messages(user_id, s["id"])
+                        st.session_state.active_session_id = s["id"]
                         st.rerun()
                 with col2:
                     if st.button("🗑", key=f"del_{s['id']}"):
-                        delete_session(s["id"])
+                        history.delete_session(user_id, s["id"])
+                        if st.session_state.active_session_id == s["id"]:
+                            st.session_state.active_session_id = None
                         st.rerun()
 
             st.divider()
             if st.button("Clear All History", use_container_width=True):
-                delete_all_sessions()
+                history.delete_all_sessions(user_id)
+                st.session_state.active_session_id = None
                 st.rerun()
         else:
             st.caption("No saved chats yet.")
@@ -443,9 +553,10 @@ def chat_page():
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
-            if message.get("sources"):
-                with st.expander("Sources"):
-                    _render_sources(message["sources"])
+            sources = message.get("sources") or {}
+            if sources.get("rag") or sources.get("web"):
+                with st.expander("📚 Sources Used"):
+                    _render_sources(sources)
 
     # ── Empty state ────────────────────────────────────────────────────────
     if not st.session_state.messages:
@@ -472,33 +583,40 @@ def chat_page():
             st.markdown(prompt)
 
         with st.chat_message("assistant"):
-            with st.spinner("🔍 Researching…"):
-                rag_chunks    = retrieve_relevant_chunks(prompt)
-                web_results   = web_search(prompt) if use_web else []
-                system_prompt = build_system_prompt(mode, rag_chunks, web_results)
-                chat_model    = get_chatgroq_model(mode)
-                response      = get_chat_response(
-                    chat_model, st.session_state.messages, system_prompt
-                )
+            try:
+                with st.spinner("🔍 Researching…"):
+                    response, sources, notes = answer(prompt, mode, use_web)
+            except Exception as e:
+                logger.exception("Answer generation failed")
+                # don't keep a question with no answer, and never store the error as an AI reply
+                st.session_state.messages.pop()
+                st.error(f"Sorry, I couldn't generate an answer: {e}")
+                st.stop()
 
             st.markdown(response)
-
-            sources = {"rag": rag_chunks, "web": web_results}
-            if rag_chunks or web_results:
+            for note in notes:
+                st.caption(note)
+            if sources["rag"] or sources["web"]:
                 with st.expander("📚 Sources Used"):
                     _render_sources(sources)
 
         st.session_state.messages.append({
             "role":    "assistant",
             "content": response,
-            "sources": sources
+            "sources": sources,
         })
 
-        # Single save point — UPDATE existing session or INSERT new one
-        st.session_state["active_session_id"] = save_session(
-            st.session_state.messages,
-            session_id=st.session_state["active_session_id"]
-        )
+        # Single save point — UPDATE the active session or INSERT a new one
+        try:
+            st.session_state.active_session_id = history.save_session(
+                user_id,
+                st.session_state.messages,
+                session_id=st.session_state.active_session_id,
+            )
+        except Exception:
+            logger.exception("Saving chat failed")
+            st.caption("⚠️ This chat couldn't be saved to history.")
+
 
 def main():
     st.set_page_config(
@@ -510,6 +628,7 @@ def main():
     )
 
     apply_custom_css()
+    init_state()
 
     with st.sidebar:
         st.title("🧠 ResearchMind")
@@ -517,7 +636,7 @@ def main():
 
     if page == "Instructions":
         instructions_page()
-    if page == "Chat":
+    else:
         chat_page()
 
 

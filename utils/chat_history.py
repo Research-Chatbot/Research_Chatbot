@@ -1,104 +1,102 @@
-import sqlite3
+"""
+SQLite chat history, isolated per user.
+
+Every row carries a user_id and every query filters on it, so one visitor
+can never list, open or delete another visitor's chats.
+"""
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 
-DB_PATH = "chat_history.db"
+DB_PATH = Path(__file__).resolve().parent.parent / "chat_history.db"
 
 
-def _get_connection():
+def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS sessions (
             id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id   TEXT NOT NULL DEFAULT '',
             title     TEXT,
             timestamp TEXT,
             messages  TEXT
         )
     """)
+    # Migrate databases created by the old version (no user_id column).
+    # Old rows get user_id '' and are therefore visible to nobody.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "user_id" not in columns:
+        conn.execute("ALTER TABLE sessions ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
     conn.commit()
     return conn
 
 
-def save_session(messages: list[dict], session_id: int = None) -> int:
+def _title(messages: list[dict]) -> str:
+    first_user = next((m["content"] for m in messages if m["role"] == "user"), "Untitled")
+    first_user = " ".join(first_user.split())
+    return first_user[:50] + "..." if len(first_user) > 50 else first_user
+
+
+def save_session(user_id: str, messages: list[dict], session_id: int | None = None) -> int | None:
     """
-    session_id is None  → INSERT new row, return new id
-    session_id exists   → UPDATE that row only, return same id
+    session_id is None → INSERT a new row and return its id.
+    session_id given   → UPDATE that row (only if it belongs to user_id) and return the same id.
+    Sources are saved too, so they still show after a chat is reloaded.
     """
     if not messages:
-        return None
-    try:
-        first_user = next(
-            (m["content"] for m in messages if m["role"] == "user"), "Untitled"
-        )
-        title         = first_user[:50] + "..." if len(first_user) > 50 else first_user
-        timestamp     = datetime.now().strftime("%d %b %Y, %I:%M %p")
-        clean_messages = [
-            {"role": m["role"], "content": m["content"]} for m in messages
-        ]
-        conn = _get_connection()
+        return session_id
 
+    payload = json.dumps([
+        {"role": m["role"], "content": m["content"], "sources": m.get("sources")}
+        for m in messages
+    ])
+    timestamp = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    title = _title(messages)
+
+    with closing(_connect()) as conn, conn:
         if session_id is not None:
-            conn.execute(
-                "UPDATE sessions SET messages=?, timestamp=?, title=? WHERE id=?",
-                (json.dumps(clean_messages), timestamp, title, session_id)
-            )
-            conn.commit()
-            conn.close()
-            return session_id
-        else:
-            cursor = conn.execute(
-                "INSERT INTO sessions (title, timestamp, messages) VALUES (?,?,?)",
-                (title, timestamp, json.dumps(clean_messages))
-            )
-            conn.commit()
-            new_id = cursor.lastrowid
-            conn.close()
-            return new_id
-    except Exception as e:
-        raise RuntimeError(f"Failed to save session: {e}")
-
-
-def load_all_sessions() -> list[dict]:
-    try:
-        conn   = _get_connection()
+            updated = conn.execute(
+                "UPDATE sessions SET messages=?, timestamp=?, title=? WHERE id=? AND user_id=?",
+                (payload, timestamp, title, session_id, user_id),
+            ).rowcount
+            if updated:
+                return session_id
+        # new chat, or the old row was deleted in the meantime
         cursor = conn.execute(
-            "SELECT id, title, timestamp FROM sessions ORDER BY id DESC"
+            "INSERT INTO sessions (user_id, title, timestamp, messages) VALUES (?,?,?,?)",
+            (user_id, title, timestamp, payload),
         )
-        rows = cursor.fetchall()
-        conn.close()
-        return [{"id": r[0], "title": r[1], "timestamp": r[2]} for r in rows]
-    except Exception:
+        return cursor.lastrowid
+
+
+def load_all_sessions(user_id: str) -> list[dict]:
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT id, title, timestamp FROM sessions WHERE user_id=? ORDER BY id DESC",
+            (user_id,),
+        ).fetchall()
+    return [{"id": r[0], "title": r[1], "timestamp": r[2]} for r in rows]
+
+
+def load_session_messages(user_id: str, session_id: int) -> list[dict]:
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT messages FROM sessions WHERE id=? AND user_id=?",
+            (session_id, user_id),
+        ).fetchone()
+    if not row:
         return []
+    return [{k: v for k, v in m.items() if v is not None} for m in json.loads(row[0])]
 
 
-def load_session_messages(session_id: int) -> list[dict]:
-    try:
-        conn   = _get_connection()
-        cursor = conn.execute(
-            "SELECT messages FROM sessions WHERE id=?", (session_id,)
-        )
-        row = cursor.fetchone()
-        conn.close()
-        return json.loads(row[0]) if row else []
-    except Exception:
-        return []
+def delete_session(user_id: str, session_id: int) -> None:
+    with closing(_connect()) as conn, conn:
+        conn.execute("DELETE FROM sessions WHERE id=? AND user_id=?", (session_id, user_id))
 
 
-def delete_session(session_id: int):
-    try:
-        conn = _get_connection()
-        conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        raise RuntimeError(f"Failed to delete session: {e}")
-
-
-def delete_all_sessions():
-    try:
-        conn = _get_connection()
-        conn.execute("DELETE FROM sessions")
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        raise RuntimeError(f"Failed to clear history: {e}")
+def delete_all_sessions(user_id: str) -> None:
+    with closing(_connect()) as conn, conn:
+        conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
