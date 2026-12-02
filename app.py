@@ -419,10 +419,25 @@ def answer(prompt: str, mode: str, use_web: bool):
             except WebSearchError:
                 notes.append("⚠️ Live web search is unavailable right now — answered without it.")
 
+    sources = {"rag": rag_chunks, "web": web_results, "query": search_query}
+
+    # Grounding enforced in code: a real question with no relevant source never reaches
+    # the model, so it cannot answer from its own training data.
+    if search_query is not None and not rag_chunks and not web_results:
+        return no_sources_message(use_web), sources, notes
+
     system_prompt = build_system_prompt(mode, rag_chunks, web_results)
     response = get_chat_response(chat_model, st.session_state.messages, system_prompt)
-    sources = {"rag": rag_chunks, "web": web_results, "query": search_query}
     return response, sources, notes
+
+
+def no_sources_message(use_web: bool) -> str:
+    if use_web:
+        return ("I couldn't find this in your uploaded papers or in web search results, "
+                "so I won't guess. Try rephrasing, or upload a paper that covers this topic.")
+    return ("Your uploaded papers don't cover this, so I won't guess. "
+            "Turn on 🌐 **Live Web Search** in the sidebar to look it up on the web, "
+            "or upload a paper that covers this topic.")
 
 
 def instructions_page():

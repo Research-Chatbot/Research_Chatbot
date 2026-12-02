@@ -62,3 +62,21 @@ def test_full_chat_turn_with_mocked_llm(monkeypatch):
     assert "Self-attention relates every token" in rendered
     assert "&lt;b&gt;Attention&lt;/b&gt;" in rendered          # web title is escaped
     assert "javascript:" not in rendered                     # unsafe link dropped
+
+def test_no_sources_means_no_llm_call(monkeypatch):
+    """Web search off + no matching paper → fixed message; the model is never asked (no made-up answers)."""
+    import models.llm
+    import utils.query
+
+    def must_not_call(*args, **kwargs):
+        raise AssertionError("the answer model must not be called without sources")
+
+    monkeypatch.setattr(models.llm, "get_chatgroq_model", lambda mode="detailed": type("M", (), {"invoke": must_not_call})())
+    monkeypatch.setattr(utils.query, "get_rewrite_model", lambda: pytest.fail("no history, so no rewrite"))
+
+    at = _app().run()
+    at.sidebar.toggle[0].set_value(False).run()
+    at.chat_input[0].set_value("what is the stock market?").run()
+    assert not at.exception
+    rendered = " ".join(m.value for m in at.markdown)
+    assert "don't cover this, so I won't guess" in rendered

@@ -40,7 +40,7 @@ MIN_CHUNK_CHARS = 100    # drop fragments shorter than this (page numbers, heade
 TOP_K_RESULTS = 4
 # Cosine similarity below this is treated as "not relevant" and never sent to the LLM.
 # Tune it on your own papers: too high → real answers get dropped, too low → noise gets in.
-MIN_RELEVANCE = 0.45
+MIN_RELEVANCE = 0.6
 
 # ── Conversation ───────────────────────────────────────────────────────────
 MAX_HISTORY_MESSAGES = 10   # only the last N messages are sent to the LLM (keeps token usage bounded)
