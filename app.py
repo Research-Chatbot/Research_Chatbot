@@ -396,7 +396,13 @@ def sync_uploaded_files(uploaded_files) -> None:
 
 
 def answer(prompt: str, mode: str, use_web: bool):
-    """Runs retrieval + generation. Returns (response, sources, notes). Raises if the LLM call fails."""
+    """
+    Runs retrieval + generation. Returns (response, sources, notes). Raises if the LLM call fails.
+
+    Scope rule: the uploaded papers decide what can be answered. A question must match
+    at least one paper chunk; web search only adds context to those topics. Off-topic
+    questions are refused in code, before any web search or model call.
+    """
     store: VectorStore = st.session_state.vector_store
     previous = st.session_state.messages[:-1]       # everything before the current question
     rag_chunks, web_results, notes = [], [], []
@@ -405,39 +411,45 @@ def answer(prompt: str, mode: str, use_web: bool):
     chat_model = get_chatgroq_model(mode)           # fails fast if the API key is missing
 
     if not is_small_talk(prompt):
+        sources = {"rag": [], "web": [], "query": None}
+        if not store.files:
+            return UPLOAD_FIRST_MESSAGE, sources, notes
+
         search_query = rewrite_followup(prompt, previous)
+        sources["query"] = search_query
 
         try:
             rag_chunks = store.search(search_query)
         except Exception:
             logger.exception("Paper retrieval failed")
-            notes.append("⚠️ Couldn't search your uploaded papers for this message.")
+            return SEARCH_FAILED_MESSAGE, sources, notes
 
-        if use_web:
+        if not rag_chunks:                          # not about the uploaded papers → refuse
+            return OFF_TOPIC_MESSAGE, sources, notes
+
+        if use_web:                                 # only for on-topic questions
             try:
                 web_results = web_search(search_query)
             except WebSearchError:
-                notes.append("⚠️ Live web search is unavailable right now — answered without it.")
+                notes.append("⚠️ Live web search is unavailable right now — answered from your papers only.")
 
     sources = {"rag": rag_chunks, "web": web_results, "query": search_query}
-
-    # Grounding enforced in code: a real question with no relevant source never reaches
-    # the model, so it cannot answer from its own training data.
-    if search_query is not None and not rag_chunks and not web_results:
-        return no_sources_message(use_web), sources, notes
-
     system_prompt = build_system_prompt(mode, rag_chunks, web_results)
     response = get_chat_response(chat_model, st.session_state.messages, system_prompt)
     return response, sources, notes
 
 
-def no_sources_message(use_web: bool) -> str:
-    if use_web:
-        return ("I couldn't find this in your uploaded papers or in web search results, "
-                "so I won't guess. Try rephrasing, or upload a paper that covers this topic.")
-    return ("Your uploaded papers don't cover this, so I won't guess. "
-            "Turn on 🌐 **Live Web Search** in the sidebar to look it up on the web, "
-            "or upload a paper that covers this topic.")
+UPLOAD_FIRST_MESSAGE = (
+    "Please upload a research paper first. I only answer questions about the papers you upload."
+)
+OFF_TOPIC_MESSAGE = (
+    "That isn't covered by your uploaded papers, so I can't answer it. "
+    "I only answer questions about your papers; Live Web Search adds extra context "
+    "to those topics, it doesn't answer unrelated questions."
+)
+SEARCH_FAILED_MESSAGE = (
+    "I couldn't search your papers just now, so I won't guess. Please try again."
+)
 
 
 def instructions_page():
@@ -446,7 +458,7 @@ def instructions_page():
 ## What is ResearchMind?
 An AI research assistant that:
 - Lets you upload multiple research PDFs and chat across all of them
-- Pulls live web results
+- Adds live web context to questions about your papers (it never answers unrelated questions)
 - Switches between Concise and Detailed response modes
 - Shows exactly which paper (and page) or web page answered your question
 
@@ -480,6 +492,7 @@ def chat_page():
         )
 
         use_web = st.toggle("🌐 Live Web Search", value=True)
+        st.caption("Adds web context to questions about your papers.")
 
         st.divider()
         if st.button("New Chat", use_container_width=True):
