@@ -1,7 +1,7 @@
 import logging
 
 try:
-    from ddgs import DDGS                      # current package name
+    from ddgs import DDGS  # current package name
 except ImportError:                            # older installs
     from duckduckgo_search import DDGS
 

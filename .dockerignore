@@ -1,0 +1,35 @@
+# Git & CI
+.git
+.github
+.gitignore
+
+# Python environments & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+secrets.toml
+.streamlit/secrets.toml
+
+# Local runtime state & test files
+chat_history.db
+chat_history.db-*
+data/
+faiss_index/
+tests/
+*.pdf
+*.log
+
+# Docs & local config
+README.md
+pyproject.toml
+.python-version

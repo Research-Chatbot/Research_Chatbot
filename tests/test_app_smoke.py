@@ -161,3 +161,24 @@ def test_small_talk_needs_no_paper(fake_llm, monkeypatch):
     assert not at.exception
     assert fake_llm.calls == 1
     assert "Please upload" not in _rendered(at)
+
+
+def test_overview_question_uses_overview_chunks_without_web_or_refusal(monkeypatch, fake_llm):
+    monkeypatch.setattr("utils.web_search.DDGS", _must_not_call)
+
+    store = FakeStore([])  # normal vector search would return [] (would have triggered refusal)
+    store.get_overview_chunks = lambda max_chunks=8: [
+        {"text": "Resume summary for Wivin.", "source": "resume.pdf", "page": 1, "relevance": None}
+    ]
+
+    at = _app()
+    at.session_state["vector_store"] = store
+    at.run()
+    at.chat_input[0].set_value("what is the uploaded document about?").run()
+
+    assert not at.exception
+    assert fake_llm.calls == 1
+    rendered = _rendered(at)
+    assert "isn't covered by your uploaded papers" not in rendered
+    assert "resume.pdf" in rendered
+    assert "overview" in rendered

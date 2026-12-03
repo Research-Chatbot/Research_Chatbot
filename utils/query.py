@@ -1,6 +1,7 @@
 """
 Decides what to search for before retrieval:
   • small talk ("hi", "thanks") → no search at all
+  • overview/summary ("what is this document about?") → sample opening/key chunks directly
   • follow-ups ("explain that more") → rewritten into a standalone query
 """
 import logging
@@ -18,6 +19,24 @@ _SMALL_TALK = re.compile(
     re.IGNORECASE,
 )
 
+_DOC_NOUN = (
+    r"(?:paper|papers|document|documents|doc|docs|pdf|pdfs|file|files|resume|cv|report|reports|article|articles)"
+)
+_OVERVIEW_QUERY = re.compile(
+    rf"^\s*(?:"
+    rf"(?:(?:can|could)\s+you\s+|please\s+)?(?:give\s+(?:me\s+)?(?:a|an)\s+)?(?:brief\s+|short\s+|quick\s+|detailed\s+)?"
+    rf"(?:summary|overview|abstract|tldr|tl;dr|gist|highlights|key\s+(?:points|takeaways|findings))"
+    rf"(?:\s+(?:of|for)\s+(?:this|the|these|all|my|uploaded)(?:\s+uploaded)?\s+{_DOC_NOUN})?"
+    rf"|(?:(?:can|could)\s+you\s+|please\s+)?(?:summarize|summarise|explain|describe|outline|review)"
+    rf"\s+(?:this|the|these|all|my|uploaded)(?:\s+uploaded)?\s+{_DOC_NOUN}"
+    rf"|what(?:'s|\s+is|\s+are)\s+(?:this|the|these|my|uploaded)(?:\s+uploaded)?\s+{_DOC_NOUN}\s+(?:about|covering|discussing)"
+    rf"|what\s+does\s+(?:this|the)(?:\s+uploaded)?\s+{_DOC_NOUN}\s+(?:cover|discuss|contain|say)"
+    rf"|tell\s+me\s+about\s+(?:this|the|these|my|uploaded)(?:\s+uploaded)?\s+{_DOC_NOUN}"
+    rf"|which\s+{_DOC_NOUN}\s+(?:are|have\s+been)\s+uploaded"
+    rf")[\s?!.,]*$",
+    re.IGNORECASE,
+)
+
 _REWRITE_INSTRUCTIONS = """You rewrite the user's latest message into a standalone search query.
 Use the conversation to resolve references like "it", "that", "this paper", "the second point".
 Keep key technical terms. If the message is already standalone, return it unchanged.
@@ -26,6 +45,11 @@ Output only the query — no quotes, no explanation."""
 
 def is_small_talk(text: str) -> bool:
     return bool(_SMALL_TALK.match(text))
+
+
+def is_overview_query(text: str) -> bool:
+    """True when the user asks what the uploaded document(s) are about or requests a summary."""
+    return bool(_OVERVIEW_QUERY.match(text))
 
 
 def rewrite_followup(question: str, previous_messages: list[dict]) -> str:

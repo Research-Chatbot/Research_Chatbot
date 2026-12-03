@@ -14,7 +14,11 @@ import numpy as np
 import pymupdf  # PyMuPDF
 
 from config.config import (
-    CHUNK_OVERLAP, CHUNK_SIZE, MIN_CHUNK_CHARS, MIN_RELEVANCE, TOP_K_RESULTS,
+    CHUNK_OVERLAP,
+    CHUNK_SIZE,
+    MIN_CHUNK_CHARS,
+    MIN_RELEVANCE,
+    TOP_K_RESULTS,
 )
 from models.embeddings import embed_texts
 
@@ -209,7 +213,7 @@ class VectorStore:
         scores, ids = self.index.search(query_vector, min(k, self.index.ntotal))
 
         results = []
-        for score, i in zip(scores[0], ids[0]):
+        for score, i in zip(scores[0], ids[0], strict=True):
             if i < 0 or score < min_score:      # -1 = empty FAISS slot
                 continue
             e = self.entries[i]
@@ -220,6 +224,39 @@ class VectorStore:
                 "relevance": round(float(score), 3),
             })
         return results
+
+    def get_overview_chunks(self, max_chunks: int = 8) -> list[dict]:
+        """
+        Returns representative chunks across uploaded files for document-level
+        overview/summary questions (or all chunks when total chunks <= max_chunks).
+        """
+        if not self.entries or max_chunks <= 0:
+            return []
+
+        if len(self.entries) <= max_chunks:
+            selected = self.entries
+        else:
+            by_file: dict[str, list[dict]] = {}
+            for entry in self.entries:
+                by_file.setdefault(entry["file_id"], []).append(entry)
+
+            # Take chunks in round-robin order starting from page 1 of each file
+            selected = []
+            queues = [list(chunks) for chunks in by_file.values()]
+            while len(selected) < max_chunks and any(queues):
+                for q in queues:
+                    if q and len(selected) < max_chunks:
+                        selected.append(q.pop(0))
+
+        return [
+            {
+                "text": e["text"],
+                "source": e["source"],
+                "page": e["page"],
+                "relevance": None,
+            }
+            for e in selected
+        ]
 
     def indexed_files(self) -> list[str]:
         return [f["name"] for f in self.files.values()]

@@ -10,11 +10,15 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "chat_history.db"
+from config.config import CHAT_HISTORY_DB_PATH
+
+DB_PATH = Path(CHAT_HISTORY_DB_PATH)
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    db_path = Path(DB_PATH)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS sessions (
             id        INTEGER PRIMARY KEY AUTOINCREMENT,

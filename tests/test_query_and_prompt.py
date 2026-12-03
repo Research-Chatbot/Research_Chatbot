@@ -67,3 +67,26 @@ def test_missing_api_key_gives_clear_error(monkeypatch):
     monkeypatch.setattr(llm, "GROQ_API_KEY", "")
     with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
         llm.get_chatgroq_model()
+
+
+@pytest.mark.parametrize("text", [
+    "what is the uploaded document about?",
+    "What is this paper about?",
+    "summarize the uploaded pdf",
+    "give me a brief overview of this document",
+    "key takeaways",
+    "what does this resume cover?",
+    "tell me about the uploaded files",
+])
+def test_overview_queries_are_detected(text):
+    assert q.is_overview_query(text)
+
+
+@pytest.mark.parametrize("text", [
+    "what is the stock market?",
+    "What is self-attention?",
+    "What does the paper say about BERT?",
+    "who is wivin?",
+])
+def test_specific_or_offtopic_queries_are_not_overview(text):
+    assert not q.is_overview_query(text)

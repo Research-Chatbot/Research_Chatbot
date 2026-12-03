@@ -1,4 +1,3 @@
-import numpy as np
 import pytest
 
 from tests.conftest import make_pdf
@@ -140,3 +139,19 @@ def test_stores_are_independent_per_user(fake_embeddings):
     alice, bob = VectorStore(), VectorStore()
     alice.add_pdf("private.pdf", make_pdf([ATTENTION]))
     assert bob.search("self attention", min_score=0.0) == []
+
+
+def test_get_overview_chunks_returns_all_for_small_docs_and_samples_large_docs(fake_embeddings):
+    store = VectorStore()
+    assert store.get_overview_chunks() == []
+
+    store.add_pdf("paper.pdf", make_pdf([ATTENTION, BIOLOGY]))
+    all_chunks = store.get_overview_chunks(max_chunks=10)
+    assert len(all_chunks) == len(store.entries)
+    assert all(c["relevance"] is None for c in all_chunks)
+
+    long_pages = [" ".join(f"Page {p} sentence {i} covers distinct details." for i in range(25)) for p in range(1, 5)]
+    store.add_pdf("long.pdf", make_pdf(long_pages))
+    sampled = store.get_overview_chunks(max_chunks=4)
+    assert len(sampled) == 4
+    assert {c["source"] for c in sampled} == {"paper.pdf", "long.pdf"}

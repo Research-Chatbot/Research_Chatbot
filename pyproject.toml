@@ -1,0 +1,50 @@
+[project]
+name = "research-chatbot"
+version = "1.0.0"
+description = "Enterprise-ready RAG research assistant powered by Streamlit, FAISS, BGE embeddings, DuckDuckGo, and Groq."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "streamlit>=1.40",
+    "langchain-core>=0.3",
+    "langchain-groq>=0.2",
+    "faiss-cpu>=1.8",
+    "sentence-transformers>=3.0",
+    "pymupdf>=1.24.3",
+    "ddgs>=9.0",
+    "python-dotenv>=1.0",
+    "numpy>=1.26",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8.0",
+]
+ocr = [
+    "pytesseract>=0.3.10",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = [
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = [
+    "E501",  # handled by formatter / long prompt strings
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402"]
