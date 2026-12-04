@@ -67,7 +67,7 @@ Research_Chatbot/
 ├── .github/
 │   └── workflows/
 │       ├── ci.yml                # Lint (ruff), unit/smoke tests (pytest), PR Docker check
-│       └── deploy.yml            # Build, push to Artifact Registry, deploy & verify Cloud Run
+│       └── deploy.yml            # Build via Cloud Build, push to Artifact Registry, deploy & verify Cloud Run
 ├── .streamlit/
 │   └── config.toml               # Streamlit server, XSRF/CORS, upload limits, and dark theme
 ├── config/
@@ -163,15 +163,15 @@ ruff check .
 
 > **New to Google Cloud?** Follow the step-by-step **[GCP Deployment Guide](docs/GCP_DEPLOYMENT_GUIDE.md)** — it walks through setting up GCP in the **Google Cloud Console** (plus optional `gcloud` terminal commands), explains every GCP service and why each step is required, and shows how to deploy directly from **GitHub Actions**.
 
-This repository includes portable GitHub Actions workflows (`.github/workflows/ci.yml` and `.github/workflows/deploy.yml`) that deploy to **Google Cloud Run** using **Workload Identity Federation (keyless OIDC authentication)**, **Artifact Registry**, and **Secret Manager**.
+This repository includes portable GitHub Actions workflows (`.github/workflows/ci.yml` and `.github/workflows/deploy.yml`) that build images with **Google Cloud Build**, store them in **Artifact Registry**, and deploy to **Google Cloud Run** using **Workload Identity Federation (keyless OIDC authentication)** and **Secret Manager**.
 
 ### 1. One-Time GCP Setup
 
 Complete the one-time setup in the **Google Cloud Console** (or optionally via `gcloud` terminal) following **[docs/GCP_DEPLOYMENT_GUIDE.md](docs/GCP_DEPLOYMENT_GUIDE.md)**:
-1. Enable `run.googleapis.com`, `artifactregistry.googleapis.com`, `secretmanager.googleapis.com`, `iam.googleapis.com`, `iamcredentials.googleapis.com`, and `sts.googleapis.com`.
+1. Enable `run.googleapis.com`, `cloudbuild.googleapis.com`, `artifactregistry.googleapis.com`, `secretmanager.googleapis.com`, `iam.googleapis.com`, `iamcredentials.googleapis.com`, and `sts.googleapis.com`.
 2. Create an **Artifact Registry** Docker repository (with a cleanup policy).
 3. Store `GROQ_API_KEY` in **Secret Manager** (`groq-api-key`) and grant `roles/secretmanager.secretAccessor` to a dedicated runtime service account.
-4. Create a deployer service account (`roles/run.admin`, `roles/artifactregistry.writer`, `roles/iam.serviceAccountUser`) and bind it to your GitHub repository via **Workload Identity Federation**.
+4. Create a deployer service account (`roles/run.admin`, `roles/artifactregistry.writer`, `roles/cloudbuild.builds.editor`, `roles/cloudbuild.builds.builder`, `roles/storage.admin`, `roles/serviceusage.serviceUsageConsumer`, `roles/iam.serviceAccountUser`) and bind it to your GitHub repository via **Workload Identity Federation**.
 
 ### 2. Configure GitHub Repository Variables & Secrets
 
@@ -197,7 +197,7 @@ In your GitHub repository go to **Settings -> Secrets and variables -> Actions**
 
 ### 3. Deploy
 
-Push to `main` or manually trigger **Actions -> Deploy to Cloud Run -> Run workflow**. The pipeline runs `ruff` + `pytest`, builds and pushes the image to Artifact Registry, deploys to Cloud Run with `--cpu-boost` and `--session-affinity`, checks `/_stcore/health`, and outputs the live URL in the workflow summary.
+Push to `main` or manually trigger **Actions -> Deploy to Cloud Run -> Run workflow**. The pipeline runs `ruff` + `pytest`, builds and pushes the image to Artifact Registry via Google Cloud Build (`gcloud builds submit`), deploys to Cloud Run with `--cpu-boost` and `--session-affinity`, checks `/_stcore/health`, and outputs the live URL in the workflow summary.
 
 ---
 

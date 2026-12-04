@@ -10,16 +10,18 @@ This guide is written for someone who is **new to Google Cloud Platform**. It ex
 
 Instead of renting and maintaining a server 24/7, we package this app as a Docker container and deploy it to **Google Cloud Run** directly from **GitHub Actions**.
 
-Every time you push to `main` (or click **Run workflow** in GitHub), GitHub automatically tests the code, builds the container image, pushes it to Google Cloud, and updates your live HTTPS app:
+Every time you push to `main` (or click **Run workflow** in GitHub), GitHub automatically tests the code, submits the `Dockerfile` to **Google Cloud Build** to build and push the container image to **Artifact Registry**, and deploys your live HTTPS app to **Cloud Run**:
 
 ```mermaid
 flowchart LR
     DEV["GitHub Repository (main branch)"] -->|"Triggers workflow"| GHA["GitHub Actions (deploy.yml)"]
     GHA -->|"1. Short-lived OIDC token"| WIF["Workload Identity Federation"]
-    WIF -->|"2. Temporary GCP access"| AR["Artifact Registry (Docker Images)"]
-    GHA -->|"3. Push container image"| AR
-    GHA -->|"4. Deploy Cloud Run service"| CR["Google Cloud Run (Live HTTPS App)"]
-    SM["Secret Manager (GROQ_API_KEY)"] -->|"5. Injected securely at runtime"| CR
+    WIF -->|"2. Temporary GCP access"| CB["Google Cloud Build"]
+    GHA -->|"3. Submit source + Dockerfile"| CB
+    CB -->|"4. Build & push image"| AR["Artifact Registry (Docker Images)"]
+    GHA -->|"5. Deploy Cloud Run service"| CR["Google Cloud Run (Live HTTPS App)"]
+    AR -->|"Pulls image"| CR
+    SM["Secret Manager (GROQ_API_KEY)"] -->|"6. Injected securely at runtime"| CR
     USER["User Browser (HTTPS)"] <--> CR
 ```
 
@@ -32,6 +34,7 @@ flowchart LR
 | **GCP Project** | A top-level container holding all cloud resources, permissions, and billing for an app. | Keeps this app completely isolated from any other projects in the GCP account. |
 | **Cloud Billing** | Links a billing account to a GCP Project. | Cloud Run and Secret Manager offer free tiers, **but GCP requires an active billing account** before Cloud Run can be enabled. |
 | **GCP APIs** | Individual cloud services (disabled by default in every new project). | Turning on only the APIs we actually use keeps the project secure and avoids accidental usage of other paid services. |
+| **Cloud Build** | Managed serverless CI build service in Google Cloud. | Builds the `Dockerfile` (CPU PyTorch + BGE model cache) inside GCP and pushes the resulting image directly to Artifact Registry (includes 120 free build-minutes/day on default machines). |
 | **Artifact Registry** | Private storage in GCP for Docker container images. | Cloud Run runs images stored here. Adding a cleanup policy removes old builds so storage costs stay minimal. |
 | **Cloud Run** | Serverless container platform that runs Docker images over HTTPS automatically. | Gives you an HTTPS URL automatically, manages SSL certificates, and **scales to 0 instances when idle** (zero compute cost when nobody is using it). |
 | **Secret Manager** | Encrypted vault for sensitive credentials like `GROQ_API_KEY`. | Keeps API keys out of GitHub commits, Docker images, and plaintext environment variables. |
@@ -66,14 +69,15 @@ Before starting, make sure you have:
 
 ### Step 2: Enable the Required Google Cloud APIs
 
-In the GCP Console top search bar, search for and **Enable** each of the following 6 APIs (click **APIs & Services -> Library**, search the API name, and click **Enable**):
+In the GCP Console top search bar, search for and **Enable** each of the following 7 APIs (click **APIs & Services -> Library**, search the API name, and click **Enable**):
 
 1. **Cloud Run Admin API** (`run.googleapis.com`) — lets GitHub Actions deploy and manage your Cloud Run web service.
-2. **Artifact Registry API** (`artifactregistry.googleapis.com`) — lets you store Docker container images in GCP.
-3. **Secret Manager API** (`secretmanager.googleapis.com`) — lets you store `GROQ_API_KEY` securely and pass it to Cloud Run.
-4. **Identity and Access Management (IAM) API** (`iam.googleapis.com`) — lets you create Service Accounts and assign permissions.
-5. **IAM Service Account Credentials API** (`iamcredentials.googleapis.com`) — lets GitHub Actions impersonate the deployer service account during CI/CD.
-6. **Security Token Service API** (`sts.googleapis.com`) — exchanges GitHub's OIDC identity token for a temporary Google Cloud access token.
+2. **Cloud Build API** (`cloudbuild.googleapis.com`) — lets Google Cloud Build compile your `Dockerfile` remotely in GCP.
+3. **Artifact Registry API** (`artifactregistry.googleapis.com`) — lets you store Docker container images in GCP.
+4. **Secret Manager API** (`secretmanager.googleapis.com`) — lets you store `GROQ_API_KEY` securely and pass it to Cloud Run.
+5. **Identity and Access Management (IAM) API** (`iam.googleapis.com`) — lets you create Service Accounts and assign permissions.
+6. **IAM Service Account Credentials API** (`iamcredentials.googleapis.com`) — lets GitHub Actions impersonate the deployer service account during CI/CD.
+7. **Security Token Service API** (`sts.googleapis.com`) — exchanges GitHub's OIDC identity token for a temporary Google Cloud access token.
 
 **Why we do this:** GCP keeps all APIs turned off by default so new projects start with minimal attack surface and zero surprise services enabled.
 
@@ -130,15 +134,20 @@ In the GCP Console top search bar, search for and **Enable** each of the followi
 
 1. Go to **IAM & Admin -> Service Accounts** -> click **+ Create Service Account**.
 2. Set **Service account name** to `sa-github-deployer` and click **Create and Continue**.
-3. Under **Grant this service account access to project**, add these 3 roles:
+3. Under **Grant this service account access to project**, add these roles:
    - **Cloud Run Admin** (`roles/run.admin`)
    - **Artifact Registry Writer** (`roles/artifactregistry.writer`)
+   - **Cloud Build Editor** (`roles/cloudbuild.builds.editor`)
+   - **Cloud Build Service Account** (`roles/cloudbuild.builds.builder`)
+   - **Storage Admin** (`roles/storage.admin`)
+   - **Service Usage Consumer** (`roles/serviceusage.serviceUsageConsumer`)
    - **Service Account User** (`roles/iam.serviceAccountUser`)
 4. Click **Done** and copy its email (`sa-github-deployer@<PROJECT_ID>.iam.gserviceaccount.com`).
 
 **Why we do this:**
 - We separate the **deployment identity** (`sa-github-deployer`) from the **running app identity** (`sa-research-runtime`).
-- `Artifact Registry Writer` lets GitHub push Docker images, `Cloud Run Admin` lets GitHub create/update the Cloud Run service, and `Service Account User` permits GitHub to attach `sa-research-runtime` to that Cloud Run service.
+- `Cloud Build Editor` + `Cloud Build Service Account` + `Storage Admin` + `Service Usage Consumer` let GitHub Actions submit `gcloud builds submit`, stage source code/logs in a regional GCS bucket, and execute the build using `sa-github-deployer`.
+- `Artifact Registry Writer` lets Cloud Build push the built image and attach `:latest`, `Cloud Run Admin` deploys the Cloud Run service, and `Service Account User` permits both acting as `sa-github-deployer` during Cloud Build and attaching `sa-research-runtime` to Cloud Run.
 
 ---
 
@@ -217,7 +226,7 @@ These values are resource IDs and emails, not passwords. Because authentication 
 1. Push your code to the `main` branch, **or** open your GitHub repository -> **Actions** -> **Deploy to Cloud Run** -> click **Run workflow**.
 2. GitHub Actions automatically runs 4 stages defined in `.github/workflows/deploy.yml`:
    - **1. Test & Validate Config:** Checks required GitHub variables, runs `ruff check .`, and runs `pytest -v`.
-   - **2. Build & Push Container Image:** Builds `Dockerfile` (CPU-only PyTorch + pre-cached `BAAI/bge-small-en-v1.5`) and pushes it to Artifact Registry.
+   - **2. Build & Push Image (Cloud Build):** Submits the source and `Dockerfile` (filtered via `.dockerignore`) to **Google Cloud Build** (`gcloud builds submit`) in your target region, builds the container image (CPU-only PyTorch + pre-cached `BAAI/bge-small-en-v1.5`), and pushes both `:<commit-sha>` and `:latest` tags to Artifact Registry.
    - **3. Deploy to Cloud Run:** Creates/updates the Cloud Run service with:
      - `--port 8080` (matches Streamlit server port)
      - `--memory 2Gi` and `--cpu 1` (fits PyTorch, embeddings, FAISS, and PDF parsing)
@@ -249,6 +258,7 @@ gcloud config set project "$PROJECT_ID"
 # Step 2: Enable required APIs
 gcloud services enable \
   run.googleapis.com \
+  cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
   secretmanager.googleapis.com \
   iam.googleapis.com \
@@ -279,7 +289,14 @@ gcloud iam service-accounts create sa-github-deployer \
 
 export DEPLOYER_SA="sa-github-deployer@${PROJECT_ID}.iam.gserviceaccount.com"
 
-for role in roles/run.admin roles/artifactregistry.writer roles/iam.serviceAccountUser; do
+for role in \
+  roles/run.admin \
+  roles/artifactregistry.writer \
+  roles/cloudbuild.builds.editor \
+  roles/cloudbuild.builds.builder \
+  roles/storage.admin \
+  roles/serviceusage.serviceUsageConsumer \
+  roles/iam.serviceAccountUser; do
   gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:${DEPLOYER_SA}" \
     --role="$role"
@@ -325,7 +342,7 @@ $GROQ_API_KEY = "gsk_your_actual_key"
 
 gcloud config set project $PROJECT_ID
 
-gcloud services enable run.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com
 
 gcloud artifacts repositories create $REPOSITORY --repository-format=docker --location=$REGION --description="Docker images for ResearchMind"
 
@@ -340,7 +357,15 @@ gcloud secrets add-iam-policy-binding groq-api-key --member="serviceAccount:$RUN
 gcloud iam service-accounts create sa-github-deployer --display-name="GitHub Actions Cloud Run Deployer"
 $DEPLOYER_SA = "sa-github-deployer@$PROJECT_ID.iam.gserviceaccount.com"
 
-foreach ($role in @("roles/run.admin", "roles/artifactregistry.writer", "roles/iam.serviceAccountUser")) {
+foreach ($role in @(
+  "roles/run.admin",
+  "roles/artifactregistry.writer",
+  "roles/cloudbuild.builds.editor",
+  "roles/cloudbuild.builds.builder",
+  "roles/storage.admin",
+  "roles/serviceusage.serviceUsageConsumer",
+  "roles/iam.serviceAccountUser"
+)) {
   gcloud projects add-iam-policy-binding $PROJECT_ID --member="serviceAccount:$DEPLOYER_SA" --role=$role
 }
 
@@ -381,4 +406,5 @@ Write-Host "GCP_WORKLOAD_IDENTITY_PROVIDER=$WIP_PROVIDER"
 | Billing / `FAILED_PRECONDITION` error enabling APIs | Project is not linked to a billing account. | Open **Billing** in GCP Console, link a billing account to the project, and retry Step 2. |
 | `Permission denied` accessing `groq-api-key` | `sa-research-runtime` lacks `Secret Manager Secret Accessor`, or `GCP_RUNTIME_SERVICE_ACCOUNT` is unset. | Grant `roles/secretmanager.secretAccessor` on `groq-api-key` to `sa-research-runtime` and set `GCP_RUNTIME_SERVICE_ACCOUNT` in GitHub Variables. |
 | `google-github-actions/auth` fails in GitHub Actions | `assertion.repository` does not match exact `owner/repo` casing, or `GCP_WORKLOAD_IDENTITY_PROVIDER` has a typo. | Verify exact `owner/repo` spelling in the WIF provider condition and double-check the copied provider string. |
+| `gcloud builds submit` fails with permission / staging bucket error | `sa-github-deployer` lacks Cloud Build or Storage permissions, or `cloudbuild.googleapis.com` is disabled. | Confirm `cloudbuild.googleapis.com` is enabled and `sa-github-deployer` has `cloudbuild.builds.editor`, `cloudbuild.builds.builder`, `storage.admin`, `serviceusage.serviceUsageConsumer`, and `iam.serviceAccountUser`. |
 | First visit takes 10–20 seconds after being idle | Normal Cloud Run **cold start** from `--min-instances 0`. | Expected for scale-to-zero hosting; set `--min-instances 1` in `.github/workflows/deploy.yml` if you want an always-warm instance. |
