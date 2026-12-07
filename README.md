@@ -1,7 +1,7 @@
 # ResearchMind — Grounded AI Research Assistant
 
 > An enterprise-ready, citation-verified RAG assistant that lets users upload PDF documents and receive grounded, page-cited answers backed by per-user vector search and optional live web context.
-
+**Live demo:** https://research-assistant-lmspmjzzoa-el.a.run.app
 ---
 
 ## Features
@@ -171,7 +171,7 @@ Complete the one-time setup in the **Google Cloud Console** (or optionally via `
 1. Enable `run.googleapis.com`, `cloudbuild.googleapis.com`, `artifactregistry.googleapis.com`, `secretmanager.googleapis.com`, `iam.googleapis.com`, `iamcredentials.googleapis.com`, and `sts.googleapis.com`.
 2. Create an **Artifact Registry** Docker repository (with a cleanup policy).
 3. Store `GROQ_API_KEY` in **Secret Manager** (`groq-api-key`) and grant `roles/secretmanager.secretAccessor` to a dedicated runtime service account.
-4. Create a deployer service account (`roles/run.admin`, `roles/artifactregistry.writer`, `roles/cloudbuild.builds.editor`, `roles/cloudbuild.builds.builder`, `roles/storage.admin`, `roles/serviceusage.serviceUsageConsumer`, `roles/iam.serviceAccountUser`) and bind it to your GitHub repository via **Workload Identity Federation**.
+4. Create a deployer service account (`roles/run.admin`, `roles/artifactregistry.repoAdmin`, `roles/cloudbuild.builds.editor`, `roles/cloudbuild.builds.builder`, `roles/storage.admin`, `roles/serviceusage.serviceUsageConsumer`, `roles/iam.serviceAccountUser`) and bind it to your GitHub repository via **Workload Identity Federation**.
 
 ### 2. Configure GitHub Repository Variables & Secrets
 
